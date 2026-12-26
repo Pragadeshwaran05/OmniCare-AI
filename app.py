@@ -1,3 +1,5 @@
+import socket
+from urllib.parse import urlparse
 import utils.network_config  # Prioritize IPv4 on Windows
 from services.doctor_ai_assistant import ask_doctor_ai
 from services.medical_document_processor import process_medical_document
@@ -19,7 +21,23 @@ from services.health_trend_analyzer import get_trend_analysis_data
 from services.clinical_copilot_service import (
     get_clinical_briefing,
     get_authorized_patient_scope,
+    is_valid_uuid,
     record_alert_review,
+    validate_doctor_session,
+)
+from services.copilot_workflow_service import (
+    list_authorized_patients,
+    override_patient_priority,
+    get_clinical_tasks,
+    update_clinical_task_status,
+    get_followup_management_data,
+    complete_followup_item,
+    generate_consultation_preparation,
+    generate_clinical_document_draft,
+    approve_and_save_clinical_document,
+    generate_handover_draft,
+    approve_and_save_handover,
+    compute_workload_analytics,
 )
 from services.clinical_query_service import execute_clinical_query
 from services.clinical_audit_service import (
@@ -93,7 +111,35 @@ supabase_admin: Client = create_client(
     SUPABASE_URL,
     SUPABASE_KEY
 )
+# TEMPORARY: Supabase DNS diagnostic
+try:
+    hostname = urlparse(SUPABASE_URL).hostname
 
+    print("========== SUPABASE DNS TEST ==========")
+    print("Hostname available:", bool(hostname))
+
+    if hostname:
+        addresses = socket.getaddrinfo(
+            hostname,
+            443,
+            type=socket.SOCK_STREAM
+        )
+
+        resolved_ips = sorted({
+            address[4][0] for address in addresses
+        })
+
+        print("DNS STATUS: SUCCESS")
+        print("Resolved IP addresses:", resolved_ips)
+
+    print("=======================================")
+
+except Exception as dns_error:
+    print("========== SUPABASE DNS TEST ==========")
+    print("DNS STATUS: FAILED")
+    print("Error type:", type(dns_error).__name__)
+    print("Error:", str(dns_error))
+    print("=======================================")
 # Use HTTP/1.1 transport to prevent HTTP/2 Windows socket EOF drops
 if hasattr(supabase_admin, "postgrest") and hasattr(supabase_admin.postgrest, "base_url"):
     supabase_admin.postgrest.session = httpx.Client(
@@ -2336,25 +2382,48 @@ def doctor_medical_records():
 # CLINICAL COPILOT (PRACTICE-LEVEL AI ASSISTANT)
 # ============================================================
 
+def _require_copilot_doctor(require_doctor_row=True):
+    """
+    Extract and validate doctor_id strictly from authenticated Flask session.
+    Never trusts frontend-supplied doctor_id.
+    """
+    ok, clean_doc_id, status_code, err_msg = validate_doctor_session(
+        session.get("doctor_id"),
+        supabase_admin,
+        require_doctor_row=require_doctor_row,
+    )
+    if not ok or not clean_doc_id:
+        if status_code == 403 and "inactive" in err_msg.lower():
+            session.pop("doctor_id", None)
+        return None, (jsonify({"success": False, "error": err_msg}), status_code)
+    return clean_doc_id, None
+
+
 @app.route("/doctor/clinical-copilot", endpoint="doctor_clinical_copilot")
 @app.route("/doctor/ai-assistant", endpoint="doctor_ai_assistant")
 def doctor_ai_assistant():
-    if "doctor_id" not in session:
+    ok, clean_doc_id, status_code, _ = validate_doctor_session(
+        session.get("doctor_id"),
+        supabase_admin,
+        require_doctor_row=False,
+    )
+    if not ok or not clean_doc_id:
+        if status_code == 403:
+            session.pop("doctor_id", None)
+            flash("Your doctor account is inactive or deactivated.", "error")
         return redirect(url_for("doctor_login"))
     return render_template("doctor/doctor_ai_assistant.html")
 
 
 @app.route("/doctor/clinical-copilot/api/briefing", methods=["GET"])
 def doctor_clinical_copilot_briefing():
-    if "doctor_id" not in session:
-        return jsonify({
-            "success": False,
-            "error": "Doctor authentication required."
-        }), 401
+    doctor_id, err_resp = _require_copilot_doctor(require_doctor_row=False)
+    if err_resp:
+        return err_resp
 
-    doctor_id = session["doctor_id"]
+    force_refresh = str(request.args.get("refresh") or request.args.get("force") or "").lower() in ("1", "true", "yes")
     try:
-        briefing_data = get_clinical_briefing(doctor_id, supabase_admin)
+        briefing_data = get_clinical_briefing(doctor_id, supabase_admin, force_refresh=force_refresh)
         return jsonify(briefing_data), 200
     except Exception as e:
         print("Clinical Copilot Briefing error:", repr(e))
@@ -2366,13 +2435,10 @@ def doctor_clinical_copilot_briefing():
 
 @app.route("/doctor/clinical-copilot/api/query", methods=["POST"])
 def doctor_clinical_copilot_query():
-    if "doctor_id" not in session:
-        return jsonify({
-            "success": False,
-            "error": "Doctor authentication required."
-        }), 401
+    doctor_id, err_resp = _require_copilot_doctor(require_doctor_row=False)
+    if err_resp:
+        return err_resp
 
-    doctor_id = session["doctor_id"]
     body = request.get_json(silent=True) or {}
     question = str(body.get("question") or "").strip()
 
@@ -2401,13 +2467,10 @@ def doctor_clinical_copilot_query():
 
 @app.route("/doctor/clinical-copilot/api/trends", methods=["GET"])
 def doctor_clinical_copilot_trends():
-    if "doctor_id" not in session:
-        return jsonify({
-            "success": False,
-            "error": "Doctor authentication required."
-        }), 401
+    doctor_id, err_resp = _require_copilot_doctor(require_doctor_row=False)
+    if err_resp:
+        return err_resp
 
-    doctor_id = session["doctor_id"]
     try:
         briefing_data = get_clinical_briefing(doctor_id, supabase_admin)
         return jsonify({
@@ -2426,13 +2489,10 @@ def doctor_clinical_copilot_trends():
 
 @app.route("/doctor/clinical-copilot/api/medication-safety", methods=["GET"])
 def doctor_clinical_copilot_medication_safety():
-    if "doctor_id" not in session:
-        return jsonify({
-            "success": False,
-            "error": "Doctor authentication required."
-        }), 401
+    doctor_id, err_resp = _require_copilot_doctor(require_doctor_row=False)
+    if err_resp:
+        return err_resp
 
-    doctor_id = session["doctor_id"]
     try:
         briefing_data = get_clinical_briefing(doctor_id, supabase_admin)
         return jsonify({
@@ -2450,13 +2510,10 @@ def doctor_clinical_copilot_medication_safety():
 
 @app.route("/doctor/clinical-copilot/api/alert-review", methods=["POST"])
 def doctor_clinical_copilot_alert_review():
-    if "doctor_id" not in session:
-        return jsonify({
-            "success": False,
-            "error": "Doctor authentication required."
-        }), 401
+    doctor_id, err_resp = _require_copilot_doctor(require_doctor_row=True)
+    if err_resp:
+        return err_resp
 
-    doctor_id = session["doctor_id"]
     body = request.get_json(silent=True) or {}
     alert_id = str(body.get("alert_id") or "").strip()
     alert_type = str(body.get("alert_type") or "alert").strip()
@@ -2469,17 +2526,39 @@ def doctor_clinical_copilot_alert_review():
             "error": "alert_id is required."
         }), 400
 
-    # Verify authorization for patient_id if provided
     if patient_id:
+        if not is_valid_uuid(patient_id):
+            return jsonify({"success": False, "error": "Invalid patient_id UUID format."}), 400
         scope = get_authorized_patient_scope(doctor_id, supabase_admin)
-        if patient_id not in scope["authorized_patient_ids"]:
+        if patient_id not in scope["authorized_patient_ids"] or patient_id not in scope["patient_map"]:
+            log_clinical_event(
+                doctor_id=doctor_id,
+                action="UNAUTHORIZED_ACCESS_ATTEMPT",
+                patient_ids=[patient_id],
+                status="DENIED",
+                metadata={"endpoint": "alert-review"},
+            )
             return jsonify({
                 "success": False,
                 "error": "You do not have active consent for this patient."
             }), 403
 
     try:
-        record = record_alert_review(doctor_id, alert_id, alert_type, patient_id, notes)
+        record = record_alert_review(
+            doctor_id, alert_id, alert_type, patient_id, notes, supabase_client=supabase_admin
+        )
+        if record.get("migration_required"):
+            return jsonify({
+                "success": False,
+                "migration_required": True,
+                "migration_file": record.get("migration_file"),
+                "error": record.get("persistence_error") or "Supabase workflow migration required."
+            }), 503
+        if record.get("persistence_error"):
+            return jsonify({
+                "success": False,
+                "error": record.get("persistence_error")
+            }), record.get("status_code", 500)
         return jsonify({
             "success": True,
             "message": "Alert marked as reviewed.",
@@ -2491,6 +2570,208 @@ def doctor_clinical_copilot_alert_review():
             "success": False,
             "error": "Failed to record alert review."
         }), 500
+
+
+@app.route("/doctor/clinical-copilot/api/patients", methods=["GET"])
+def doctor_clinical_copilot_patients():
+    doctor_id, err_resp = _require_copilot_doctor(require_doctor_row=True)
+    if err_resp:
+        return err_resp
+    search = request.args.get("search", "")
+    page = request.args.get("page", 1, type=int)
+    per_page = request.args.get("per_page", 20, type=int)
+    try:
+        return jsonify(list_authorized_patients(doctor_id, supabase_admin, search=search, page=page, per_page=per_page)), 200
+    except Exception as e:
+        print("Clinical Copilot Patients error:", repr(e))
+        return jsonify({"success": False, "error": "Failed to load authorized patients."}), 500
+
+
+@app.route("/doctor/clinical-copilot/api/priority/override", methods=["POST"])
+def doctor_clinical_copilot_priority_override():
+    doctor_id, err_resp = _require_copilot_doctor(require_doctor_row=True)
+    if err_resp:
+        return err_resp
+    body = request.get_json(silent=True) or {}
+    patient_id = str(body.get("patient_id") or "").strip()
+    action_status = str(body.get("status") or "reviewed").strip()
+    override_priority = body.get("override_priority")
+    notes = str(body.get("notes") or "").strip()
+    if not patient_id:
+        return jsonify({"success": False, "error": "patient_id is required."}), 400
+    res = override_patient_priority(
+        doctor_id=doctor_id,
+        patient_id=patient_id,
+        action_status=action_status,
+        supabase_client=supabase_admin,
+        override_priority=override_priority,
+        clinician_notes=notes,
+    )
+    status_code = res.pop("status_code", 200 if res.get("success") else 500)
+    return jsonify(res), status_code
+
+
+@app.route("/doctor/clinical-copilot/api/tasks", methods=["GET"])
+def doctor_clinical_copilot_tasks():
+    doctor_id, err_resp = _require_copilot_doctor(require_doctor_row=True)
+    if err_resp:
+        return err_resp
+    category = request.args.get("category", "all")
+    search = request.args.get("search", "")
+    page = request.args.get("page", 1, type=int)
+    per_page = request.args.get("per_page", 25, type=int)
+    try:
+        return jsonify(get_clinical_tasks(doctor_id, supabase_admin, category=category, search=search, page=page, per_page=per_page)), 200
+    except Exception as e:
+        print("Clinical Copilot Tasks error:", repr(e))
+        return jsonify({"success": False, "error": "Failed to load clinical tasks."}), 500
+
+
+@app.route("/doctor/clinical-copilot/api/tasks/status", methods=["POST"])
+def doctor_clinical_copilot_task_status():
+    doctor_id, err_resp = _require_copilot_doctor(require_doctor_row=True)
+    if err_resp:
+        return err_resp
+    body = request.get_json(silent=True) or {}
+    res = update_clinical_task_status(doctor_id, body, supabase_admin)
+    status_code = res.pop("status_code", 200 if res.get("success") else 500)
+    return jsonify(res), status_code
+
+
+@app.route("/doctor/clinical-copilot/api/followups", methods=["GET"])
+def doctor_clinical_copilot_followups():
+    doctor_id, err_resp = _require_copilot_doctor(require_doctor_row=True)
+    if err_resp:
+        return err_resp
+    status_filter = request.args.get("status", "all")
+    page = request.args.get("page", 1, type=int)
+    per_page = request.args.get("per_page", 25, type=int)
+    try:
+        return jsonify(get_followup_management_data(doctor_id, supabase_admin, status_filter=status_filter, page=page, per_page=per_page)), 200
+    except Exception as e:
+        print("Clinical Copilot Followups error:", repr(e))
+        return jsonify({"success": False, "error": "Failed to load follow-up data."}), 500
+
+
+@app.route("/doctor/clinical-copilot/api/followups/complete", methods=["POST"])
+def doctor_clinical_copilot_followup_complete():
+    doctor_id, err_resp = _require_copilot_doctor(require_doctor_row=True)
+    if err_resp:
+        return err_resp
+    body = request.get_json(silent=True) or {}
+    patient_id = str(body.get("patient_id") or "").strip()
+    followup_key = str(body.get("followup_key") or "").strip()
+    notes = str(body.get("notes") or "").strip()
+    res = complete_followup_item(doctor_id, patient_id, followup_key, notes, supabase_admin)
+    status_code = res.pop("status_code", 200 if res.get("success") else 500)
+    return jsonify(res), status_code
+
+
+@app.route("/doctor/clinical-copilot/api/consultation-prep", methods=["POST"])
+def doctor_clinical_copilot_consultation_prep():
+    doctor_id, err_resp = _require_copilot_doctor(require_doctor_row=True)
+    if err_resp:
+        return err_resp
+    body = request.get_json(silent=True) or {}
+    patient_id = str(body.get("patient_id") or "").strip()
+    include_ai = bool(body.get("include_ai", True))
+    if not patient_id:
+        return jsonify({"success": False, "error": "patient_id is required."}), 400
+    res = generate_consultation_preparation(doctor_id, patient_id, supabase_admin, include_ai=include_ai)
+    status_code = res.pop("status_code", 200 if res.get("success") else 500)
+    return jsonify(res), status_code
+
+
+@app.route("/doctor/clinical-copilot/api/documentation/generate", methods=["POST"])
+def doctor_clinical_copilot_doc_generate():
+    doctor_id, err_resp = _require_copilot_doctor(require_doctor_row=True)
+    if err_resp:
+        return err_resp
+    body = request.get_json(silent=True) or {}
+    patient_id = str(body.get("patient_id") or "").strip()
+    doc_type = str(body.get("doc_type") or "consultation_note").strip()
+    clinician_inputs = body.get("clinician_inputs") if isinstance(body.get("clinician_inputs"), dict) else {}
+    if not patient_id:
+        return jsonify({"success": False, "error": "patient_id is required."}), 400
+    res = generate_clinical_document_draft(doctor_id, patient_id, doc_type, clinician_inputs, supabase_admin)
+    status_code = res.pop("status_code", 200 if res.get("success") else 500)
+    return jsonify(res), status_code
+
+
+@app.route("/doctor/clinical-copilot/api/documentation/save", methods=["POST"])
+def doctor_clinical_copilot_doc_save():
+    doctor_id, err_resp = _require_copilot_doctor(require_doctor_row=True)
+    if err_resp:
+        return err_resp
+    body = request.get_json(silent=True) or {}
+    patient_id = str(body.get("patient_id") or "").strip()
+    doc_type = str(body.get("doc_type") or "consultation_note").strip()
+    edited_payload = body.get("edited_payload") if isinstance(body.get("edited_payload"), dict) else {}
+    explicit_approval = bool(body.get("explicit_approval", False))
+    if not patient_id:
+        return jsonify({"success": False, "error": "patient_id is required."}), 400
+    res = approve_and_save_clinical_document(
+        doctor_id=doctor_id,
+        patient_id=patient_id,
+        doc_type=doc_type,
+        edited_payload=edited_payload,
+        explicit_approval=explicit_approval,
+        supabase_client=supabase_admin,
+        session_data=session,
+    )
+    status_code = res.pop("status_code", 200 if res.get("success") else 500)
+    return jsonify(res), status_code
+
+
+@app.route("/doctor/clinical-copilot/api/handover/generate", methods=["POST"])
+def doctor_clinical_copilot_handover_generate():
+    doctor_id, err_resp = _require_copilot_doctor(require_doctor_row=True)
+    if err_resp:
+        return err_resp
+    body = request.get_json(silent=True) or {}
+    patient_id = str(body.get("patient_id") or "").strip()
+    shift_notes = str(body.get("shift_notes") or "").strip()
+    if not patient_id:
+        return jsonify({"success": False, "error": "patient_id is required."}), 400
+    res = generate_handover_draft(doctor_id, patient_id, shift_notes, supabase_admin)
+    status_code = res.pop("status_code", 200 if res.get("success") else 500)
+    return jsonify(res), status_code
+
+
+@app.route("/doctor/clinical-copilot/api/handover/save", methods=["POST"])
+def doctor_clinical_copilot_handover_save():
+    doctor_id, err_resp = _require_copilot_doctor(require_doctor_row=True)
+    if err_resp:
+        return err_resp
+    body = request.get_json(silent=True) or {}
+    patient_id = str(body.get("patient_id") or "").strip()
+    edited_handover = body.get("edited_handover") if isinstance(body.get("edited_handover"), dict) else {}
+    explicit_approval = bool(body.get("explicit_approval", False))
+    if not patient_id:
+        return jsonify({"success": False, "error": "patient_id is required."}), 400
+    res = approve_and_save_handover(
+        doctor_id=doctor_id,
+        patient_id=patient_id,
+        edited_handover=edited_handover,
+        explicit_approval=explicit_approval,
+        supabase_client=supabase_admin,
+        session_data=session,
+    )
+    status_code = res.pop("status_code", 200 if res.get("success") else 500)
+    return jsonify(res), status_code
+
+
+@app.route("/doctor/clinical-copilot/api/analytics", methods=["GET"])
+def doctor_clinical_copilot_analytics():
+    doctor_id, err_resp = _require_copilot_doctor(require_doctor_row=True)
+    if err_resp:
+        return err_resp
+    days = request.args.get("days", 30, type=int)
+    try:
+        return jsonify(compute_workload_analytics(doctor_id, supabase_admin, days=days)), 200
+    except Exception as e:
+        print("Clinical Copilot Analytics error:", repr(e))
+        return jsonify({"success": False, "error": "Failed to compute workload analytics."}), 500
 
 
 # ============================================================
